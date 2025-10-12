@@ -274,44 +274,43 @@ def convert_time(time_string):
 
 
 async def find_valve_entity(self, entity_id):
-    """Find the local calibration entity for the TRV.
+    """Find a valve position sensor that belongs to the TRV device."""
 
-    This is a hacky way to find the local calibration entity for the TRV. It is not possible to find the entity
-    automatically, because the entity_id is not the same as the friendly_name. The friendly_name is the same for all
-    thermostats of the same brand, but the entity_id is different.
-
-    Parameters
-    ----------
-    self :
-            self instance of better_thermostat
-
-    Returns
-    -------
-    str
-            the entity_id of the local calibration entity
-    None
-            if no local calibration entity was found
-    """
     entity_registry = er.async_get(self.hass)
     reg_entity = entity_registry.async_get(entity_id)
     if reg_entity is None:
         return None
-    entity_entries = async_entries_for_config_entry(
+
+    def _is_valve_candidate(entry) -> bool:
+        uid = (entry.unique_id or "").lower()
+        ent_id = entry.entity_id.lower()
+        return any(
+            marker in uid or marker in ent_id
+            for marker in ("valve", "_position", "ventil")
+        )
+
+    # Prefer entries belonging to the same config entry but fall back to the
+    # entire registry if the valve sensor is managed by another integration
+    candidates = async_entries_for_config_entry(
         entity_registry, reg_entity.config_entry_id
     )
-    for entity in entity_entries:
-        uid = entity.unique_id
-        # Make sure we use the correct device entities
-        if entity.device_id == reg_entity.device_id:
-            if "_valve_position" in uid or "_position" in uid:
-                _LOGGER.debug(
-                    f"better thermostat: Found valve position entity {
-                        entity.entity_id} for {entity_id}"
-                )
-                return entity.entity_id
+    if not candidates:
+        candidates = entity_registry.entities.values()
+
+    for entry in candidates:
+        if entry.device_id != reg_entity.device_id:
+            continue
+        if _is_valve_candidate(entry):
+            _LOGGER.debug(
+                "better thermostat: Found valve position entity %s for %s",
+                entry.entity_id,
+                entity_id,
+            )
+            return entry.entity_id
 
     _LOGGER.debug(
-        f"better thermostat: Could not find valve position entity for {entity_id}"
+        "better thermostat: Could not find valve position entity for %s",
+        entity_id,
     )
     return None
 
@@ -337,48 +336,45 @@ async def find_battery_entity(self, entity_id):
 
 
 async def find_local_calibration_entity(self, entity_id):
-    """Find the local calibration entity for the TRV.
+    """Find the local calibration entity for the TRV."""
 
-    This is a hacky way to find the local calibration entity for the TRV. It is not possible to find the entity
-    automatically, because the entity_id is not the same as the friendly_name. The friendly_name is the same for all
-    thermostats of the same brand, but the entity_id is different.
-
-    Parameters
-    ----------
-    self :
-            self instance of better_thermostat
-
-    Returns
-    -------
-    str
-            the entity_id of the local calibration entity
-    None
-            if no local calibration entity was found
-    """
     entity_registry = er.async_get(self.hass)
     reg_entity = entity_registry.async_get(entity_id)
     if reg_entity is None:
         return None
-    entity_entries = async_entries_for_config_entry(
+
+    def _is_calibration_candidate(entry) -> bool:
+        uid = f"{entry.unique_id} {entry.entity_id}".lower()
+        return any(
+            marker in uid
+            for marker in (
+                "temperature_calibration",
+                "temperature_offset",
+                "temperatur_offset",
+            )
+        )
+
+    # Prefer entries from the same config entry but allow cross-entry matches
+    candidates = async_entries_for_config_entry(
         entity_registry, reg_entity.config_entry_id
     )
-    for entity in entity_entries:
-        uid = entity.unique_id + " " + entity.entity_id
-        # Make sure we use the correct device entities
-        if entity.device_id == reg_entity.device_id:
-            if (
-                "temperature_calibration" in uid
-                or "temperature_offset" in uid
-                or "temperatur_offset" in uid
-            ):
-                _LOGGER.debug(
-                    f"better thermostat: Found local calibration entity {
-                        entity.entity_id} for {entity_id}"
-                )
-                return entity.entity_id
+    if not candidates:
+        candidates = entity_registry.entities.values()
+
+    for entry in candidates:
+        if entry.device_id != reg_entity.device_id:
+            continue
+        if _is_calibration_candidate(entry):
+            _LOGGER.debug(
+                "better thermostat: Found local calibration entity %s for %s",
+                entry.entity_id,
+                entity_id,
+            )
+            return entry.entity_id
 
     _LOGGER.debug(
-        f"better thermostat: Could not find local calibration entity for {entity_id}"
+        "better thermostat: Could not find local calibration entity for %s",
+        entity_id,
     )
     return None
 

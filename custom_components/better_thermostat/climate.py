@@ -76,6 +76,7 @@ from .utils.const import (
     ATTR_STATE_SAVED_TEMPERATURE,
     ATTR_STATE_PRESET_TEMPERATURE,
     ATTR_STATE_WINDOW_OPEN,
+    ATTR_VALVE_POSITION,
     BETTERTHERMOSTAT_SET_TEMPERATURE_SCHEMA,
     CONF_COOLER,
     CONF_HEATER,
@@ -97,7 +98,12 @@ from .utils.const import (
     VERSION,
 )
 from .utils.controlling import control_queue, control_trv
-from .utils.helpers import convert_to_float, find_battery_entity, get_hvac_bt_mode
+from .utils.helpers import (
+    convert_to_float,
+    find_battery_entity,
+    find_valve_entity,
+    get_hvac_bt_mode,
+)
 from .utils.watcher import check_all_entities
 from .utils.weather import check_ambient_air_temperature, check_weather
 from .utils.helpers import normalize_hvac_mode
@@ -284,6 +290,7 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
         self.device_name = name
         self.model = model
         self.real_trvs = {}
+        self._valve_entity_map: dict[str, str] = {}
         self.entity_ids = []
         self.all_trvs = heater_entity_id
         self.sensor_entity_id = sensor_entity_id
@@ -584,6 +591,31 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
             return
 
         self.hass.async_create_task(trigger_cooler_change(self, event))
+
+    async def _trigger_valve_change(self, event):
+        _check = await check_all_entities(self)
+        if _check is False:
+            return
+        self.async_set_context(event.context)
+        entity_id = event.data.get("entity_id")
+        if entity_id is None:
+            return
+        trv = self._valve_entity_map.get(entity_id)
+        if trv is None:
+            return
+        new_state = event.data.get("new_state")
+        if new_state is None:
+            return
+
+        valve_position = convert_to_float(
+            str(new_state.state), self.device_name, "valve_update"
+        )
+        if valve_position is None:
+            return
+
+        self.real_trvs[trv]["valve_position"] = valve_position
+        self.real_trvs[trv]["last_valve_position"] = valve_position
+        self.async_write_ha_state()
 
     async def startup(self):
         """Run when entity about to be added.
@@ -1028,6 +1060,13 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
             for trv in self.real_trvs.keys():
                 self.all_entities.append(trv)
                 await init(self, trv)
+
+                valve_entity = self.real_trvs[trv].get("valve_position_entity")
+                if valve_entity is None:
+                    valve_entity = await find_valve_entity(self, trv)
+                    if valve_entity is not None:
+                        self.real_trvs[trv]["valve_position_entity"] = valve_entity
+
                 if self.real_trvs[trv]["calibration"] != 1:
                     self.real_trvs[trv]["last_calibration"] = await get_current_offset(
                         self, trv
@@ -1051,6 +1090,18 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
                     self.device_name,
                     "startup",
                 )
+                if valve_entity is not None:
+                    self._valve_entity_map[valve_entity] = trv
+                    if valve_entity not in self.all_entities:
+                        self.all_entities.append(valve_entity)
+                    valve_state = self.hass.states.get(valve_entity)
+                    if valve_state is not None:
+                        self.real_trvs[trv]["valve_position"] = convert_to_float(
+                            valve_state.state,
+                            self.device_name,
+                            "startup.valve_sensor",
+                        )
+
                 self.real_trvs[trv]["max_temp"] = convert_to_float(
                     str(self.hass.states.get(trv).attributes.get("max_temp", 30)),
                     self.device_name,
@@ -1075,6 +1126,21 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
                     self.device_name,
                     "startup",
                 )
+                model_name = (self.real_trvs[trv]["model"] or "").lower()
+                if "eve" in model_name and "thermo" in model_name:
+                    self.real_trvs[trv]["min_temp"] = 10.0
+                    self.real_trvs[trv]["max_temp"] = 30.0
+                    if self.real_trvs[trv]["local_calibration_min"] is not None:
+                        self.real_trvs[trv]["local_calibration_min"] = max(
+                            -2.5,
+                            self.real_trvs[trv]["local_calibration_min"],
+                        )
+                    if self.real_trvs[trv]["local_calibration_max"] is not None:
+                        self.real_trvs[trv]["local_calibration_max"] = min(
+                            2.5,
+                            self.real_trvs[trv]["local_calibration_max"],
+                        )
+
                 self.real_trvs[trv]["hvac_modes"] = self.hass.states.get(
                     trv
                 ).attributes.get("hvac_modes", None)
@@ -1094,6 +1160,17 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
                     "startup()",
                 )
                 await control_trv(self, trv)
+
+            min_candidates = [
+                data.get("min_temp") for data in self.real_trvs.values() if data.get("min_temp") is not None
+            ]
+            max_candidates = [
+                data.get("max_temp") for data in self.real_trvs.values() if data.get("max_temp") is not None
+            ]
+            if min_candidates:
+                self.bt_min_temp = max(min_candidates)
+            if max_candidates:
+                self.bt_max_temp = min(max_candidates)
 
             await self._trigger_time(None)
             await self._trigger_check_weather(None)
@@ -1162,6 +1239,14 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
                 self.async_on_remove(
                     async_track_state_change_event(
                         self.hass, [self.cooler_entity_id], self._tigger_cooler_change
+                    )
+                )
+            if self._valve_entity_map:
+                self.async_on_remove(
+                    async_track_state_change_event(
+                        self.hass,
+                        list(self._valve_entity_map.keys()),
+                        self._trigger_valve_change,
                     )
                 )
             _LOGGER.info("better_thermostat %s: startup completed.", self.device_name)
@@ -1431,6 +1516,14 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
                 for k, v in self._original_preset_temperatures.items()
             ),
         }
+
+        valve_snapshot = {
+            trv: self.real_trvs[trv].get("valve_position")
+            for trv in self.real_trvs
+            if self.real_trvs[trv].get("valve_position") is not None
+        }
+        if valve_snapshot:
+            dev_specific[ATTR_VALVE_POSITION] = json.dumps(valve_snapshot)
 
         # Optional telemetry (memory friendly): only count & last cycle + normalized power
         if hasattr(self, "heating_cycles") and len(self.heating_cycles) > 0:

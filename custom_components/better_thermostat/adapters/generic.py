@@ -2,7 +2,7 @@ import asyncio
 import logging
 
 from homeassistant.components.number.const import SERVICE_SET_VALUE
-from ..utils.helpers import find_local_calibration_entity
+from ..utils.helpers import find_local_calibration_entity, find_valve_entity
 from .base import wait_for_calibration_entity_or_timeout
 from ..utils.helpers import normalize_hvac_mode
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -13,11 +13,15 @@ _LOGGER = logging.getLogger(__name__)
 async def get_info(self, entity_id):
     """Get info from TRV."""
     support_offset = False
+    support_valve = False
 
     offset = await find_local_calibration_entity(self, entity_id)
     if offset is not None:
         support_offset = True
-    return {"support_offset": support_offset, "support_valve": False}
+    valve = await find_valve_entity(self, entity_id)
+    if valve is not None:
+        support_valve = True
+    return {"support_offset": support_offset, "support_valve": support_valve}
 
 
 async def init(self, entity_id):
@@ -38,6 +42,16 @@ async def init(self, entity_id):
             entity_id,
             self.real_trvs[entity_id]["local_temperature_calibration_entity"],
         )
+
+    if self.real_trvs[entity_id]["valve_position_entity"] is None:
+        valve_entity = await find_valve_entity(self, entity_id)
+        if valve_entity is not None:
+            self.real_trvs[entity_id]["valve_position_entity"] = valve_entity
+            _LOGGER.debug(
+                "better_thermostat %s: uses valve position entity %s",
+                self.device_name,
+                valve_entity,
+            )
 
     return None
 
