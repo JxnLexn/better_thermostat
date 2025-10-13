@@ -1,6 +1,6 @@
 {
   "domain": "better_thermostat",
-  "name": "Better Thermostat Extended",
+  "name": "Better Thermostat",
   "after_dependencies": [
     "climate",
     "zwave_js"
